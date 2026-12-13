@@ -1,0 +1,7 @@
+sounddevice
+numpy
+scipy
+pyaudiowpatch
+winrt-runtime
+winrt-Windows.Media.Control
+winrt-Windows.Foundation
