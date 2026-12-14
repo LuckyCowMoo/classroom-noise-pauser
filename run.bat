@@ -3,6 +3,7 @@ setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
 set "PYTHON_EXE="
+set "TRIED_PIP=0"
 
 :: 1. Check if Python is already available (avoiding Windows Store stub)
 python -c "import sys" >nul 2>&1
@@ -17,8 +18,15 @@ if not errorlevel 1 (
     goto :check_deps
 )
 
-:: 2. Python not found — try installing via winget
+:: 2. Python not found — ask user before installing via winget
 echo Python was not found on this PC.
+choice /C YN /M "Would you like to install Python 3.11 automatically now"
+if errorlevel 2 (
+    echo Cancelled. Please install Python 3.11+ from https://www.python.org/downloads/
+    pause
+    exit /b 1
+)
+
 where winget >nul 2>&1
 if errorlevel 1 (
     echo.
@@ -59,19 +67,39 @@ if not defined PYTHON_EXE (
 )
 
 :check_deps
-:: 3. Install required Python packages if any are missing
 "%PYTHON_EXE%" -c "import sounddevice, numpy, scipy, pyaudiowpatch, winrt.windows.media.control" >nul 2>&1
-if errorlevel 1 (
-    echo Installing required Python packages...
-    "%PYTHON_EXE%" -m pip install -r requirements.txt
-    if errorlevel 1 (
-        echo.
-        echo Failed to install dependencies from requirements.txt.
-        pause
-        exit /b 1
-    )
+if not errorlevel 1 goto :launch
+
+echo.
+echo Some required Python dependencies are missing.
+choice /C YN /M "Would you like to install the dependencies now and retry"
+if errorlevel 2 (
+    echo Cancelled. Run: "%PYTHON_EXE%" -m pip install -r requirements.txt
+    pause
+    exit /b 1
 )
 
-:: 4. Launch the app
+:install_deps
+set "TRIED_PIP=1"
+echo Installing required Python packages...
+"%PYTHON_EXE%" -m pip install -r requirements.txt
+if errorlevel 1 (
+    echo.
+    echo Failed to install dependencies from requirements.txt.
+    pause
+    exit /b 1
+)
+
+:launch
 "%PYTHON_EXE%" noise_pauser.py
-if errorlevel 1 pause
+if not errorlevel 1 exit /b 0
+
+if "%TRIED_PIP%"=="0" (
+    echo.
+    echo Classroom Noise Pauser exited with an error.
+    choice /C YN /M "Install/update dependencies from requirements.txt and retry"
+    if not errorlevel 2 goto :install_deps
+)
+
+pause
+exit /b 1
