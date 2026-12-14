@@ -15,6 +15,7 @@ Monitors classroom microphone volume in a separate live-meter window and automat
 ## Controls
 
 - **Live Meter & Cutoff Line**: Shows the current room audio level in dBFS (green below cutoff, yellow approaching cutoff, red above cutoff) with a peak-hold marker and a vertical cutoff line.
+- **Hide Controls (Transparent Overlay)**: Hides all sliders, settings, and window borders, making the background 100% transparent so you can overlay the meter bar directly on top of your Firefox video. In overlay mode, the countdown banner only appears when paused/counting down. Use **Move** (or right-drag the bar) to reposition it and **Show Controls** to restore the full window.
 - **Cutoff Slider**: Adjusts the threshold between `-80 dB` and `0 dB`.
 - **Monitoring Enabled**: Turns automatic pausing/resuming on or off without closing the window.
 - **Auto-resume after quiet**: Automatically resumes a video that this app paused once noise stays below the cutoff for the configured delay.

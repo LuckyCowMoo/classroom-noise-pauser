@@ -47,6 +47,7 @@ MAX_DB = 0.0
 UI_TICK_MS = 100
 SMTC_POLL_INTERVAL_S = 0.5
 PAUSE_GRACE_S = 1.2
+CHROMA_KEY = "#010203"
 
 # Standard Windows desktop Firefox AppUserModelID hash
 FIREFOX_AUMID_HINT = "308046b0af4a39cb"
@@ -63,6 +64,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "ignore_speakers": True,
     "speaker_margin_db": 9.0,
     "dark_mode": False,
+    "overlay_mode": False,
     "device": None,
     "always_on_top": True,
     "speaker_model": None,
@@ -500,8 +502,8 @@ class NoisePauserApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Classroom Noise Meter")
-        self.root.geometry("760x560")
-        self.root.minsize(620, 500)
+        self.root.geometry("760x610")
+        self.root.minsize(620, 550)
 
         self.settings = self._load_settings()
         self.echo_engine = SpeakerEchoEngine(start_worker=True)
@@ -524,6 +526,10 @@ class NoisePauserApp:
         self._dragging_meter: bool = False
         self._syncing_slider: bool = False
         self._calibrating_ui: bool = False
+        self.overlay_mode: bool = bool(self.settings.get("overlay_mode", False))
+        self._normal_geometry: str = "760x610"
+        self._drag_offset_x: int = 0
+        self._drag_offset_y: int = 0
 
         # Tk variables
         self.threshold_var = tk.DoubleVar(value=float(self.settings["threshold_db"]))
@@ -559,6 +565,8 @@ class NoisePauserApp:
         self._start_selected_mic()
         if self.ignore_speakers_var.get():
             self.loopback.start()
+        if self.overlay_mode:
+            self._apply_overlay_mode()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(UI_TICK_MS, self._tick)
@@ -601,6 +609,7 @@ class NoisePauserApp:
             "ignore_speakers": bool(self.ignore_speakers_var.get()),
             "speaker_margin_db": round(margin_val, 1),
             "dark_mode": bool(self.dark_mode_var.get()),
+            "overlay_mode": bool(self.overlay_mode),
             "device": self.mic_var.get() or None,
             "always_on_top": bool(self.always_on_top_var.get()),
             "speaker_model": self.echo_engine.export_state(),
@@ -614,12 +623,12 @@ class NoisePauserApp:
         self.outer = ttk.Frame(self.root, padding=16)
         self.outer.pack(fill=tk.BOTH, expand=True)
 
-        # Top row: Large classroom-visible status/countdown + dB readout
-        top_frame = ttk.Frame(self.outer)
-        top_frame.pack(fill=tk.X, pady=(0, 10))
+        # Top row (Full mode): Large classroom-visible status/countdown + dB + Hide button
+        self.top_frame = ttk.Frame(self.outer)
+        self.top_frame.pack(fill=tk.X, pady=(0, 10))
 
         self.status_label = tk.Label(
-            top_frame,
+            self.top_frame,
             text="Listening",
             font=("Segoe UI", 26, "bold"),
             anchor="w",
@@ -627,14 +636,63 @@ class NoisePauserApp:
         self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         self.db_label = tk.Label(
-            top_frame,
+            self.top_frame,
             text="-80.0 dB",
             font=("Consolas", 22, "bold"),
             anchor="e",
         )
         self.db_label.pack(side=tk.RIGHT)
 
-        # Thicker Meter Canvas for classroom visibility
+        # Compact overlay header (Overlay mode only)
+        self.overlay_bar = tk.Frame(self.outer, bg=CHROMA_KEY)
+
+        self.overlay_status_canvas = tk.Canvas(
+            self.overlay_bar,
+            height=54,
+            bg=CHROMA_KEY,
+            highlightthickness=0,
+            cursor="fleur",
+        )
+        self.overlay_status_canvas.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.overlay_status_canvas.bind("<Configure>", lambda _e: self._draw_overlay_status())
+        self.overlay_status_canvas.bind("<Button-1>", self._start_window_drag)
+        self.overlay_status_canvas.bind("<B1-Motion>", self._on_window_drag)
+
+        pill_frame = tk.Frame(self.overlay_bar, bg=CHROMA_KEY)
+        pill_frame.pack(side=tk.RIGHT, anchor="ne", pady=(2, 0))
+
+        self.drag_handle = tk.Label(
+            pill_frame,
+            text="Move",
+            bg="#1e293b",
+            fg="#e2e8f0",
+            font=("Segoe UI", 9, "bold"),
+            padx=9,
+            pady=4,
+            cursor="fleur",
+        )
+        self.drag_handle.pack(side=tk.LEFT, padx=(0, 6))
+        self.drag_handle.bind("<Button-1>", self._start_window_drag)
+        self.drag_handle.bind("<B1-Motion>", self._on_window_drag)
+
+        self.show_controls_btn = tk.Button(
+            pill_frame,
+            text="Show Controls",
+            bg="#1e293b",
+            fg="#f8fafc",
+            activebackground="#334155",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self._toggle_overlay_mode,
+        )
+        self.show_controls_btn.pack(side=tk.LEFT)
+
+        # Thicker Meter Canvas for classroom visibility (visible in both modes)
         self.meter_canvas = tk.Canvas(
             self.outer,
             height=116,
@@ -646,9 +704,15 @@ class NoisePauserApp:
         self.meter_canvas.bind("<Button-1>", self._on_meter_click)
         self.meter_canvas.bind("<B1-Motion>", self._on_meter_drag)
         self.meter_canvas.bind("<ButtonRelease-1>", self._on_meter_release)
+        self.meter_canvas.bind("<Button-3>", self._start_window_drag)
+        self.meter_canvas.bind("<B3-Motion>", self._on_window_drag)
+
+        # Collapsible controls container (hidden in overlay mode)
+        self.controls_container = ttk.Frame(self.outer)
+        self.controls_container.pack(fill=tk.X)
 
         # Cutoff slider row
-        slider_frame = ttk.Frame(self.outer)
+        slider_frame = ttk.Frame(self.controls_container)
         slider_frame.pack(fill=tk.X, pady=(0, 12))
 
         ttk.Label(slider_frame, text="Cutoff:").pack(side=tk.LEFT)
@@ -671,7 +735,7 @@ class NoisePauserApp:
         self.cutoff_value_label.pack(side=tk.RIGHT)
 
         # Controls grid
-        controls = ttk.LabelFrame(self.outer, text="Controls", padding=10)
+        controls = ttk.LabelFrame(self.controls_container, text="Controls", padding=10)
         controls.pack(fill=tk.X, pady=(0, 10))
         controls.columnconfigure(1, weight=1)
         controls.columnconfigure(3, weight=1)
@@ -769,7 +833,7 @@ class NoisePauserApp:
         ).grid(row=4, column=2, columnspan=2, sticky="w", pady=(6, 0))
 
         # Action buttons row
-        btn_frame = ttk.Frame(self.outer)
+        btn_frame = ttk.Frame(self.controls_container)
         btn_frame.pack(fill=tk.X, pady=(0, 8))
 
         ttk.Button(
@@ -793,7 +857,7 @@ class NoisePauserApp:
         self.calibrate_btn.pack(side=tk.RIGHT)
 
         # Footer status: SMTC vs fallback + speaker filter + mic errors
-        footer = ttk.Frame(self.outer)
+        footer = ttk.Frame(self.controls_container)
         footer.pack(fill=tk.X)
 
         footer_top = ttk.Frame(footer)
@@ -808,11 +872,24 @@ class NoisePauserApp:
         self.speaker_label = ttk.Label(footer, text="")
         self.speaker_label.pack(fill=tk.X, anchor="w", pady=(2, 0))
 
+        # Large bottom-center button to enter transparent overlay mode
+        bottom_center = ttk.Frame(self.controls_container)
+        bottom_center.pack(fill=tk.X, pady=(12, 0))
+
+        self.hide_controls_btn = ttk.Button(
+            bottom_center,
+            text="Hide Controls (Overlay Mode)",
+            style="Large.TButton",
+            command=self._toggle_overlay_mode,
+        )
+        self.hide_controls_btn.pack(anchor="center")
+
     def _apply_theme(self) -> None:
         t = self._theme()
-        self.root.configure(bg=t["bg"])
-        self.style.configure(".", background=t["bg"], foreground=t["fg"])
-        self.style.configure("TFrame", background=t["bg"])
+        win_bg = CHROMA_KEY if self.overlay_mode else t["bg"]
+        self.root.configure(bg=win_bg)
+        self.style.configure(".", background=win_bg, foreground=t["fg"])
+        self.style.configure("TFrame", background=win_bg)
         self.style.configure("TLabel", background=t["bg"], foreground=t["fg"])
         self.style.configure("TLabelframe", background=t["bg"], bordercolor=t["border"])
         self.style.configure("TLabelframe.Label", background=t["bg"], foreground=t["fg"])
@@ -833,6 +910,18 @@ class NoisePauserApp:
         )
         self.style.map(
             "TButton",
+            background=[("active", t["border"])],
+        )
+        self.style.configure(
+            "Large.TButton",
+            background=t["surface"],
+            foreground=t["fg"],
+            bordercolor=t["border"],
+            font=("Segoe UI", 12, "bold"),
+            padding=(28, 10),
+        )
+        self.style.map(
+            "Large.TButton",
             background=[("active", t["border"])],
         )
         self.style.configure(
@@ -864,13 +953,86 @@ class NoisePauserApp:
         self.status_label.configure(bg=t["bg"])
         self.db_label.configure(bg=t["bg"], fg=t["fg"])
         self.meter_canvas.configure(
-            bg=t["meter_bg"],
+            bg=CHROMA_KEY if self.overlay_mode else t["meter_bg"],
             highlightbackground=t["meter_outline"],
         )
         self.mode_label.configure(foreground=t["muted"])
         self.speaker_label.configure(foreground=t["muted"])
         self.mic_err_label.configure(foreground=t["err"])
         self._draw_meter()
+        if self.overlay_mode:
+            self._draw_overlay_status()
+
+    def _toggle_overlay_mode(self) -> None:
+        self.overlay_mode = not self.overlay_mode
+        self._apply_overlay_mode()
+        self._save_settings()
+
+    def _apply_overlay_mode(self) -> None:
+        self.root.update_idletasks()
+        if self.overlay_mode:
+            if not self.root.overrideredirect():
+                self._normal_geometry = self.root.geometry()
+            cur_w = max(560, self.root.winfo_width() if self.root.winfo_width() > 200 else 720)
+            cur_x = self.root.winfo_x()
+            cur_y = self.root.winfo_y()
+
+            self.top_frame.pack_forget()
+            self.controls_container.pack_forget()
+            self.overlay_bar.pack(fill=tk.X, pady=(0, 4), before=self.meter_canvas)
+            self.outer.configure(padding=8)
+            self.meter_canvas.configure(height=92, highlightthickness=0)
+
+            self.root.overrideredirect(True)
+            self.root.update_idletasks()
+            self.root.attributes("-transparentcolor", CHROMA_KEY)
+            self.root.attributes("-topmost", True)
+            self.root.minsize(420, 145)
+            self.root.geometry(f"{cur_w}x168+{cur_x}+{cur_y}")
+        else:
+            self.overlay_bar.pack_forget()
+            self.root.attributes("-transparentcolor", "")
+            self.root.overrideredirect(False)
+            self.root.update_idletasks()
+            self._apply_always_on_top()
+
+            self.outer.configure(padding=16)
+            self.meter_canvas.configure(height=116, highlightthickness=1)
+            self.top_frame.pack(fill=tk.X, pady=(0, 10), before=self.meter_canvas)
+            self.controls_container.pack(fill=tk.X)
+            self.root.minsize(620, 550)
+            self.root.geometry(self._normal_geometry)
+        self._apply_theme()
+
+    def _start_window_drag(self, event) -> None:
+        if not self.overlay_mode:
+            return
+        self._drag_offset_x = event.x_root - self.root.winfo_x()
+        self._drag_offset_y = event.y_root - self.root.winfo_y()
+
+    def _on_window_drag(self, event) -> None:
+        if not self.overlay_mode:
+            return
+        x = event.x_root - self._drag_offset_x
+        y = event.y_root - self._drag_offset_y
+        self.root.geometry(f"+{x}+{y}")
+
+    def _draw_overlay_status(
+        self, text: str = "", color: str = "#fbbf24", size: int = 32
+    ) -> None:
+        c = self.overlay_status_canvas
+        c.delete("all")
+        if not text:
+            return
+        w = max(20, c.winfo_width())
+        h = max(20, c.winfo_height())
+        font = ("Segoe UI", size, "bold")
+        # Crisp dark outline so text stays legible over bright video frames
+        for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1)):
+            c.create_text(
+                8 + dx, h // 2 + dy, text=text, fill="#020617", font=font, anchor="w"
+            )
+        c.create_text(8, h // 2, text=text, fill=color, font=font, anchor="w")
 
     def _select_saved_device(self) -> None:
         saved = self.settings.get("device")
@@ -887,7 +1049,8 @@ class NoisePauserApp:
         self.mic_err_label.config(text=self.audio.error_message or "")
 
     def _apply_always_on_top(self) -> None:
-        self.root.attributes("-topmost", bool(self.always_on_top_var.get()))
+        topmost = True if self.overlay_mode else bool(self.always_on_top_var.get())
+        self.root.attributes("-topmost", topmost)
 
     def _on_always_on_top_changed(self) -> None:
         self._apply_always_on_top()
@@ -1045,10 +1208,10 @@ class NoisePauserApp:
         h = max(20, c.winfo_height())
         pad = 12
         bar_w = max(10, w - 2 * pad)
-        bar_top = 24
-        bar_bottom = h - 22
+        bar_top = 22 if self.overlay_mode else 24
+        bar_bottom = (h - 6) if self.overlay_mode else (h - 22)
 
-        # Background track + dB scale ticks
+        # Background track + optional dB scale ticks
         c.create_rectangle(
             pad,
             bar_top,
@@ -1058,17 +1221,18 @@ class NoisePauserApp:
             outline=t["meter_outline"],
             width=2,
         )
-        for tick_db in range(-80, 1, 10):
-            tx = pad + db_to_ratio(float(tick_db)) * bar_w
-            c.create_line(tx, bar_bottom, tx, bar_bottom + 5, fill=t["tick"])
-            if tick_db in (-80, -60, -40, -20, 0):
-                c.create_text(
-                    tx,
-                    bar_bottom + 13,
-                    text=f"{tick_db}",
-                    fill=t["tick_text"],
-                    font=("Segoe UI", 9, "bold"),
-                )
+        if not self.overlay_mode:
+            for tick_db in range(-80, 1, 10):
+                tx = pad + db_to_ratio(float(tick_db)) * bar_w
+                c.create_line(tx, bar_bottom, tx, bar_bottom + 5, fill=t["tick"])
+                if tick_db in (-80, -60, -40, -20, 0):
+                    c.create_text(
+                        tx,
+                        bar_bottom + 13,
+                        text=f"{tick_db}",
+                        fill=t["tick_text"],
+                        font=("Segoe UI", 9, "bold"),
+                    )
 
         thresh = float(self.threshold_var.get())
         level = self.smoothed_db
@@ -1099,9 +1263,19 @@ class NoisePauserApp:
         cx = pad + db_to_ratio(thresh) * bar_w
         c.create_line(cx, bar_top - 5, cx, bar_bottom + 3, fill="#ffffff", width=6)
         c.create_line(cx, bar_top - 5, cx, bar_bottom + 3, fill="#ef4444", width=3)
+        lx = min(max(cx, pad + 40), w - pad - 40)
+        if self.overlay_mode:
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                c.create_text(
+                    lx + dx,
+                    11 + dy,
+                    text=f"Cutoff {thresh:.0f} dB",
+                    fill="#020617",
+                    font=("Segoe UI", 10, "bold"),
+                )
         c.create_text(
-            min(max(cx, pad + 38), w - pad - 38),
-            12,
+            lx,
+            11 if self.overlay_mode else 12,
             text=f"Cutoff {thresh:.0f} dB",
             fill="#fca5a5",
             font=("Segoe UI", 10, "bold"),
@@ -1242,6 +1416,16 @@ class NoisePauserApp:
             self.manual_resume_btn.state(["!disabled"])
 
         self._draw_meter()
+        if self.overlay_mode:
+            if self.paused_by_app:
+                ov_color = "#f87171" if status_color == t["red"] else "#fbbf24"
+                self._draw_overlay_status(status_text, ov_color, min(status_size, 32))
+            elif not enabled:
+                self._draw_overlay_status("Monitoring off", "#cbd5e1", 20)
+            elif self._calibrating_ui:
+                self._draw_overlay_status("Calibrating speakers...", "#fbbf24", 20)
+            else:
+                self._draw_overlay_status("")
         self.root.after(UI_TICK_MS, self._tick)
 
     def _on_close(self) -> None:
